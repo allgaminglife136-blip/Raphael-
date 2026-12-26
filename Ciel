@@ -1,0 +1,513 @@
+name: Build CIEL
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Create project
+        run: |
+          mkdir -p app/src/main/java/com/ciel/app app/src/main/res/xml
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include(":app")
+          EOF
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.7.3"
+              id("org.jetbrains.kotlin.android") version "2.0.21"
+          }
+          android {
+              namespace = "com.ciel.app"
+              compileSdk = 35
+              defaultConfig {
+                  applicationId = "com.ciel.app"
+                  minSdk = 26
+                  targetSdk = 35
+                  versionCode = 3
+                  versionName = "3.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          EOF
+          cat > app/src/main/res/xml/service.xml <<'EOF'
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:canRetrieveWindowContent="true"
+              android:canPerformGestures="true" />
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
+              <queries>
+                  <intent>
+                      <action android:name="android.intent.action.MAIN" />
+                      <category android:name="android.intent.category.LAUNCHER" />
+                  </intent>
+                  <intent>
+                      <action android:name="android.intent.action.TTS_SERVICE" />
+                  </intent>
+              </queries>
+              <application android:label="CIEL" android:allowBackup="false"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true"
+                      android:launchMode="singleTask">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".CielService" android:exported="true"
+                      android:label="CIEL"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data android:name="android.accessibilityservice"
+                          android:resource="@xml/service" />
+                  </service>
+              </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/ciel/app/CielService.kt <<'EOF'
+          package com.ciel.app
+
+          import android.accessibilityservice.AccessibilityService
+          import android.accessibilityservice.GestureDescription
+          import android.content.Intent
+          import android.graphics.Path
+          import android.graphics.PixelFormat
+          import android.view.Gravity
+          import android.view.WindowManager
+          import android.view.accessibility.AccessibilityEvent
+          import android.view.accessibility.AccessibilityNodeInfo
+          import android.widget.Button
+
+          class CielService : AccessibilityService() {
+              companion object {
+                  var instance: CielService? = null
+              }
+
+              private var floating: Button? = null
+              private val secret = Regex("\\b(otp|cvv|upi|pin|password)\\b|পাসওয়ার্ড", RegexOption.IGNORE_CASE)
+              private val danger = Regex("\\b(pay|send|buy|purchase|order|delete|transfer|confirm|install|uninstall)\\b|পাঠান|পেমেন্ট|কিনুন|ডিলিট|মুছ", RegexOption.IGNORE_CASE)
+              private val blocked = listOf("bank", "pay", "upi", "wallet", "paisa", "sbi", "icici", "hdfc",
+                  "axis", "kotak", "bkash", "nagad", "authenticator", "settings", "packageinstaller")
+
+              override fun onServiceConnected() {
+                  instance = this
+                  val button = Button(this).apply {
+                      text = "🎤"
+                      textSize = 22f
+                      setOnClickListener {
+                          startActivity(Intent(this@CielService, MainActivity::class.java)
+                              .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                              .putExtra("listen", true))
+                      }
+                  }
+                  val params = WindowManager.LayoutParams(150, 150,
+                      WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT)
+                  params.gravity = Gravity.END or Gravity.CENTER_VERTICAL
+                  (getSystemService(WINDOW_SERVICE) as WindowManager).addView(button, params)
+                  floating = button
+              }
+
+              override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+              override fun onInterrupt() {}
+
+              override fun onUnbind(intent: Intent?): Boolean {
+                  floating?.let { (getSystemService(WINDOW_SERVICE) as WindowManager).removeView(it) }
+                  floating = null
+                  instance = null
+                  return super.onUnbind(intent)
+              }
+
+              private fun label(n: AccessibilityNodeInfo) =
+                  (n.text?.toString() ?: "") + " " + (n.contentDescription?.toString() ?: "")
+
+              private fun sensitive(n: AccessibilityNodeInfo?): Boolean {
+                  if (n == null) return false
+                  if (n.isPassword || secret.containsMatchIn(label(n))) return true
+                  return (0 until n.childCount).any { sensitive(n.getChild(it)) }
+              }
+
+              private fun unsafe(): Boolean {
+                  val root = rootInActiveWindow ?: return true
+                  val app = root.packageName?.toString().orEmpty().lowercase()
+                  return blocked.any { app.contains(it) } || sensitive(root)
+              }
+
+              fun back() { performGlobalAction(GLOBAL_ACTION_BACK) }
+              fun home() { performGlobalAction(GLOBAL_ACTION_HOME) }
+
+              fun scroll(down: Boolean): String {
+                  if (unsafe()) return "নিরাপত্তার জন্য এই স্ক্রিনে কিছু করব না"
+                  val m = resources.displayMetrics
+                  val x = m.widthPixels / 2f
+                  val low = m.heightPixels * 0.75f
+                  val high = m.heightPixels * 0.3f
+                  val path = Path()
+                  path.moveTo(x, if (down) low else high)
+                  path.lineTo(x, if (down) high else low)
+                  dispatchGesture(GestureDescription.Builder()
+                      .addStroke(GestureDescription.StrokeDescription(path, 0, 350)).build(), null, null)
+                  return "স্ক্রল করলাম"
+              }
+
+              private fun find(n: AccessibilityNodeInfo?, target: String): AccessibilityNodeInfo? {
+                  if (n == null) return null
+                  if (n.isVisibleToUser && label(n).lowercase().contains(target)) return n
+                  for (i in 0 until n.childCount) {
+                      val found = find(n.getChild(i), target)
+                      if (found != null) return found
+                  }
+                  return null
+              }
+
+              fun click(target: String): String {
+                  if (unsafe() || danger.containsMatchIn(target)) return "নিরাপত্তার জন্য এটা করব না"
+                  var node = find(rootInActiveWindow, target) ?: return "লেখাটা স্ক্রিনে পাইনি"
+                  if (danger.containsMatchIn(label(node))) return "নিরাপত্তার জন্য এটা করব না"
+                  while (!node.isClickable) node = node.parent ?: return "এখানে ক্লিক করা যায় না"
+                  if (danger.containsMatchIn(label(node))) return "নিরাপত্তার জন্য এটা করব না"
+                  node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                  return "ক্লিক করলাম"
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/ciel/app/MainActivity.kt <<'EOF'
+          package com.ciel.app
+
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.content.Intent
+          import android.hardware.camera2.CameraCharacteristics
+          import android.hardware.camera2.CameraManager
+          import android.net.Uri
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.provider.AlarmClock
+          import android.provider.Settings
+          import android.speech.RecognizerIntent
+          import android.speech.tts.TextToSpeech
+          import android.text.InputType
+          import android.view.Gravity
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.net.HttpURLConnection
+          import java.net.URL
+          import java.text.Normalizer
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+
+          class MainActivity : Activity() {
+              private lateinit var text: TextView
+              private lateinit var input: EditText
+              private lateinit var tts: TextToSpeech
+              private val history = mutableListOf<JSONObject>()
+              private var busy = false
+              private val prefs by lazy { getSharedPreferences("ciel", MODE_PRIVATE) }
+              private val model = "gemini-3.5-flash-lite"
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  text = TextView(this).apply {
+                      textSize = 20f
+                      gravity = Gravity.CENTER
+                      setPadding(40, 40, 40, 40)
+                      text = "আমি CIEL"
+                  }
+                  input = EditText(this).apply { hint = "এখানে লিখুন..." }
+                  val send = button("পাঠান") {
+                      val words = input.text.toString().trim()
+                      if (words.isNotEmpty()) {
+                          input.setText("")
+                          handle(words)
+                      }
+                  }
+                  val mic = button("🎤 বলুন") { listen() }
+                  val key = button("🔑 API Key") { askKey() }
+                  val control = button("👆 ফোন কন্ট্রোল চালু করুন") {
+                      startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                  }
+                  val scroll = ScrollView(this).apply { addView(text) }
+                  setContentView(LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      fitsSystemWindows = true
+                      addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+                      addView(input)
+                      addView(send)
+                      addView(mic)
+                      addView(key)
+                      addView(control)
+                  })
+                  tts = TextToSpeech(this) { status ->
+                      if (status == TextToSpeech.SUCCESS) tts.language = Locale("bn", "IN")
+                  }
+                  if (intent.getBooleanExtra("listen", false)) listen()
+              }
+
+              override fun onNewIntent(intent: Intent) {
+                  super.onNewIntent(intent)
+                  if (intent.getBooleanExtra("listen", false)) listen()
+              }
+
+              private fun button(label: String, action: () -> Unit) = Button(this).apply {
+                  text = label
+                  textSize = 18f
+                  setOnClickListener { action() }
+              }
+
+              private fun askKey() {
+                  val field = EditText(this).apply {
+                      inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                  }
+                  AlertDialog.Builder(this)
+                      .setTitle("Gemini API Key")
+                      .setView(field)
+                      .setPositiveButton("Save") { _, _ ->
+                          prefs.edit().putString("key", field.text.toString().trim()).apply()
+                          say("Key সেভ হয়েছে")
+                      }
+                      .setNegativeButton("Cancel", null)
+                      .show()
+              }
+
+              private fun listen() {
+                  if (::tts.isInitialized) tts.stop()
+                  val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                  i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                  i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "bn-IN")
+                  try {
+                      startActivityForResult(i, 1)
+                  } catch (e: Exception) {
+                      say("এই ফোনে ভয়েস ইনপুট পাওয়া যায়নি")
+                  }
+              }
+
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  val words = data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()
+                  if (requestCode == 1 && words != null) handle(words)
+              }
+
+              private fun norm(s: String) = Normalizer.normalize(s.lowercase(), Normalizer.Form.NFC)
+
+              private fun String.has(vararg keys: String) = keys.any { contains(norm(it)) }
+
+              private fun control(action: (CielService) -> String) {
+                  val service = CielService.instance
+                  if (service == null) {
+                      say("আগে ফোন কন্ট্রোল চালু করুন")
+                      return
+                  }
+                  moveTaskToBack(true)
+                  Handler(Looper.getMainLooper()).postDelayed({ say(action(service)) }, 1200)
+              }
+
+              private fun open(i: Intent, message: String) {
+                  try {
+                      startActivity(i)
+                      say(message)
+                  } catch (e: Exception) {
+                      say("এটা খুলতে পারলাম না")
+                  }
+              }
+
+              private fun handle(words: String) {
+                  var cmd = norm(words)
+                  "০১২৩৪৫৬৭৮৯".forEachIndexed { n, c -> cmd = cmd.replace(c, '0' + n) }
+                  mapOf("ইউটিউব" to "youtube", "হোয়াটসঅ্যাপ" to "whatsapp", "ক্যামেরা" to "camera",
+                      "ক্রোম" to "chrome", "টেলিগ্রাম" to "telegram", "ইনস্টাগ্রাম" to "instagram")
+                      .forEach { (bn, en) -> cmd = cmd.replace(norm(bn), en) }
+                  val tokens = cmd.split(" ").filter { it.isNotBlank() }
+                  val numbers = Regex("\\d+").findAll(cmd).mapNotNull { it.value.toIntOrNull() }.toList()
+                  val digits = cmd.filter { it in '0'..'9' || it == '+' }
+                  val clickWords = listOf("ক্লিক", "করো", "কর", "click", "on", "এ", "চাপো").map { norm(it) }
+                  val searchWords = listOf("সার্চ", "search", "করো", "কর", "এ", "তে", "on", "in", "open", "ওপেন").map { norm(it) }
+
+                  if (cmd.startsWith(norm("মনে রাখো")) || cmd.startsWith("remember")) {
+                      val old = prefs.getString("memory", "")
+                      prefs.edit().putString("memory", old + "\n" + words).apply()
+                      say("মনে রাখলাম")
+                  } else if (cmd.has("সব ভুলে যাও", "forget all")) {
+                      prefs.edit().remove("memory").apply()
+                      history.clear()
+                      say("সব ভুলে গেছি")
+                  } else if (cmd.has("ক্লিক", "click") && tokens.size in 2..6) {
+                      val target = tokens.filterNot { it in clickWords }.joinToString(" ")
+                      if (target.isEmpty()) return
+                      AlertDialog.Builder(this)
+                          .setTitle("'" + target + "' এ ক্লিক করব?")
+                          .setPositiveButton("হ্যাঁ") { _, _ -> control { it.click(target) } }
+                          .setNegativeButton("না", null)
+                          .show()
+                  } else if (cmd.has("স্ক্রল", "scroll") && tokens.size <= 4) {
+                      val down = !cmd.has("উপরে", "আপ", "up")
+                      control { it.scroll(down) }
+                  } else if (cmd.trim() in listOf("ব্যাক", "পিছনে যাও", "back", "go back").map { norm(it) }) {
+                      control { it.back(); "পিছনে গেলাম" }
+                  } else if (cmd.trim() in listOf("হোম", "হোমে যাও", "home", "go home").map { norm(it) }) {
+                      control { it.home(); "হোমে গেলাম" }
+                  } else if (cmd.has("টাইমার", "timer") && numbers.isNotEmpty()) {
+                      val unit = if (cmd.has("সেকেন্ড", "second")) 1 else if (cmd.has("ঘণ্টা", "ঘন্টা", "hour")) 3600 else 60
+                      open(Intent(AlarmClock.ACTION_SET_TIMER)
+                          .putExtra(AlarmClock.EXTRA_LENGTH, numbers[0] * unit), "টাইমার খুলছি")
+                  } else if (cmd.has("অ্যালার্ম", "এলার্ম", "alarm") && numbers.isNotEmpty()) {
+                      open(Intent(AlarmClock.ACTION_SET_ALARM)
+                          .putExtra(AlarmClock.EXTRA_HOUR, numbers[0])
+                          .putExtra(AlarmClock.EXTRA_MINUTES, numbers.getOrElse(1) { 0 }),
+                          "অ্যালার্ম খুলছি, সকাল না রাত দেখে নিন")
+                  } else if (tokens.any { it == norm("কল") || it == "call" } && digits.length >= 3) {
+                      open(Intent(Intent.ACTION_DIAL, Uri.parse("tel:" + digits)), "ডায়াল খুলছি")
+                  } else if (cmd.has("সার্চ", "search")) {
+                      val query = tokens.filterNot {
+                          it in searchWords || it.startsWith("youtube") || it.startsWith("google") || it.startsWith(norm("গুগল"))
+                      }.joinToString(" ")
+                      if (query.isEmpty()) {
+                          say("কী সার্চ করব?")
+                          return
+                      }
+                      val base = if (cmd.contains("youtube")) "https://www.youtube.com/results?search_query="
+                          else "https://www.google.com/search?q="
+                      open(Intent(Intent.ACTION_VIEW, Uri.parse(base + Uri.encode(query))), "সার্চ করছি")
+                  } else if (cmd.has("open", "ওপেন", "খোল", "খুল") && openApp(cmd)) {
+                      return
+                  } else if (cmd.has("টর্চ", "torch", "flashlight")) {
+                      torch(!cmd.has("বন্ধ", "অফ", "off"))
+                  } else if (cmd.has("কটা বাজে", "কয়টা বাজে", "what time")) {
+                      say("এখন " + SimpleDateFormat("h:mm a", Locale("bn", "IN")).format(Date()))
+                  } else {
+                      askAI(words)
+                  }
+              }
+
+              private fun openApp(cmd: String): Boolean {
+                  val main = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                  val app = packageManager.queryIntentActivities(main, 0)
+                      .map { norm(it.loadLabel(packageManager).toString()) to it.activityInfo.packageName }
+                      .filter { it.first.length > 1 && cmd.contains(it.first) }
+                      .maxByOrNull { it.first.length } ?: return false
+                  val launch = packageManager.getLaunchIntentForPackage(app.second) ?: return false
+                  say("খুলছি")
+                  startActivity(launch)
+                  return true
+              }
+
+              private fun torch(on: Boolean) {
+                  try {
+                      val cm = getSystemService(CAMERA_SERVICE) as CameraManager
+                      val id = cm.cameraIdList.first {
+                          cm.getCameraCharacteristics(it).get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                      }
+                      cm.setTorchMode(id, on)
+                      say(if (on) "টর্চ জ্বালালাম" else "টর্চ বন্ধ করলাম")
+                  } catch (e: Exception) {
+                      say("টর্চ চালাতে পারলাম না")
+                  }
+              }
+
+              private fun message(role: String, value: String) = JSONObject()
+                  .put("role", role)
+                  .put("parts", JSONArray().put(JSONObject().put("text", value)))
+
+              private fun askAI(words: String) {
+                  val key = prefs.getString("key", "").orEmpty()
+                  if (key.isEmpty()) {
+                      say("আগে API Key বাটনে চাপ দিয়ে key দিন")
+                      return
+                  }
+                  if (busy) return
+                  busy = true
+                  text.text = "ভাবছি..."
+                  val question = message("user", words)
+                  val system = "You are CIEL, a friendly female personal assistant. " +
+                      "Reply briefly in the user's language (Bengali, Hindi or English), without markdown. " +
+                      "You cannot control the phone from this chat, so never claim you did. " +
+                      "Things the user asked you to remember:" + prefs.getString("memory", "")
+                  val body = JSONObject()
+                      .put("system_instruction", JSONObject()
+                          .put("parts", JSONArray().put(JSONObject().put("text", system))))
+                      .put("contents", JSONArray(history + question))
+                      .toString()
+                  Thread {
+                      var answer: String
+                      var ok = false
+                      try {
+                          val url = URL("https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent")
+                          val c = url.openConnection() as HttpURLConnection
+                          c.requestMethod = "POST"
+                          c.connectTimeout = 20000
+                          c.readTimeout = 60000
+                          c.doOutput = true
+                          c.setRequestProperty("Content-Type", "application/json")
+                          c.setRequestProperty("x-goog-api-key", key)
+                          c.outputStream.use { it.write(body.toByteArray()) }
+                          val code = c.responseCode
+                          val stream = if (code == 200) c.inputStream else c.errorStream
+                          val result = stream.bufferedReader().use { it.readText() }
+                          if (code == 200) {
+                              val parts = JSONObject(result).getJSONArray("candidates")
+                                  .getJSONObject(0).getJSONObject("content").getJSONArray("parts")
+                              answer = (0 until parts.length())
+                                  .map { parts.getJSONObject(it) }
+                                  .filter { !it.optBoolean("thought") }
+                                  .joinToString("") { it.optString("text") }
+                              ok = true
+                          } else {
+                              answer = "Error " + code + ": " +
+                                  JSONObject(result).getJSONObject("error").getString("message")
+                          }
+                      } catch (e: Exception) {
+                          answer = "সমস্যা হয়েছে: " + e.message
+                      }
+                      runOnUiThread {
+                          busy = false
+                          if (ok) {
+                              history.add(question)
+                              history.add(message("model", answer))
+                              while (history.size > 12) history.removeAt(0)
+                          }
+                          say(answer)
+                      }
+                  }.start()
+              }
+
+              private fun say(message: String) {
+                  text.text = message
+                  val spoken = message.replace("*", "").replace("#", "").take(3900)
+                  if (::tts.isInitialized) tts.speak(spoken, TextToSpeech.QUEUE_FLUSH, null, "ciel")
+              }
+
+              override fun onDestroy() {
+                  tts.shutdown()
+                  super.onDestroy()
+              }
+          }
+          EOF
+      - run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CIEL-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
